@@ -18,6 +18,29 @@ export function lineDashFor(style: LineStyle): number[] {
   return [];
 }
 
+/** Insert `item` keeping `arr` sorted by time; an equal time is replaced. */
+function upsertSorted<T extends { time: Time }>(arr: T[], item: T): number {
+  const n = arr.length;
+  if (n === 0 || item.time > arr[n - 1].time) {
+    arr.push(item);
+    return n;
+  }
+  const i = lowerBound(arr, item.time);
+  if (arr[i].time === item.time) arr[i] = item;
+  else arr.splice(i, 0, item);
+  return i;
+}
+
+/** Path for `color`, created on first use (one fill/stroke per colour). */
+function pathFor(paths: Map<string, Path2D>, color: string): Path2D {
+  let p = paths.get(color);
+  if (!p) {
+    p = new Path2D();
+    paths.set(color, p);
+  }
+  return p;
+}
+
 export interface BaseSeriesOptions {
   id?: string;
   title?: string;
@@ -61,7 +84,7 @@ export abstract class Series {
   }
 
   /** @internal */
-  attach(host: SeriesHost): void {
+  attach(host: SeriesHost | null): void {
     this.host = host;
   }
 
@@ -77,6 +100,7 @@ export abstract class Series {
       this.crosshairMarkerVisible = opts.crosshairMarkerVisible;
     }
     if (opts.valueFormat !== undefined) this.valueFormat = opts.valueFormat;
+    this.host?.onSeriesOptionsChanged();
     this.host?.invalidateMain();
   }
 
@@ -86,19 +110,12 @@ export abstract class Series {
     return this;
   }
 
-  /** Append a point, or replace the last one if the time matches. */
+  /**
+   * Append a point, or replace the point with the same time. Out-of-order
+   * points are inserted in place.
+   */
   update(point: DataPoint): this {
-    const d = this.data;
-    const last = d[d.length - 1];
-    if (last && point.time < last.time) {
-      // Out-of-order: fall back to a full re-sort insert.
-      d.push(point);
-      d.sort((a, b) => a.time - b.time);
-    } else if (last && point.time === last.time) {
-      d[d.length - 1] = point;
-    } else {
-      d.push(point);
-    }
+    upsertSorted(this.data, point);
     this.host?.onSeriesDataChanged();
     return this;
   }
@@ -106,6 +123,7 @@ export abstract class Series {
   setVisible(visible: boolean): this {
     if (this.visible !== visible) {
       this.visible = visible;
+      this.host?.onSeriesOptionsChanged();
       this.host?.invalidateMain();
     }
     return this;
@@ -310,11 +328,12 @@ export class LineSeries extends Series {
     if (this.pointMarkersVisible) {
       const r = this.pointMarkersRadius;
       ctx.fillStyle = this.color;
+      ctx.beginPath();
       for (let i = 0; i < x.length; i++) {
-        ctx.beginPath();
+        ctx.moveTo(x[i] + r, y[i]);
         ctx.arc(x[i], y[i], r, 0, Math.PI * 2);
-        ctx.fill();
       }
+      ctx.fill();
     }
   }
 }
@@ -350,27 +369,54 @@ export class HistogramSeries extends Series {
   }
 
   draw(rc: RenderContext): void {
-    const { ctx } = rc;
+    const { ctx, plot } = rc;
     const [i0, i1] = this.visibleRange(rc.timeMin, rc.timeMax);
     if (i1 < i0) return;
-    const baseY = rc.valueToY(this.base);
-    let bw = rc.pixelsPerPoint * this.barWidthFraction;
-    bw = Math.max(1, Math.min(bw, 48));
-    const thin = bw <= 1.25;
+    const d = this.data;
+    const base = this.base;
+    const baseY = rc.valueToY(base);
+    const pos = new Path2D();
+    const neg = new Path2D();
+    const stick = (path: Path2D, x: number, w: number, v: number): void => {
+      const y = rc.valueToY(v);
+      path.rect(x, Math.min(y, baseY), w, Math.max(1, Math.abs(y - baseY)));
+    };
 
-    for (let i = i0; i <= i1; i++) {
-      const p = this.data[i];
-      const x = rc.timeToX(p.time);
-      const y = rc.valueToY(p.value);
-      ctx.fillStyle = p.value >= this.base ? this.positiveColor : this.negativeColor;
-      const top = Math.min(y, baseY);
-      const h = Math.max(1, Math.abs(y - baseY));
-      if (thin) {
-        ctx.fillRect(Math.round(x), top, 1, h);
-      } else {
-        ctx.fillRect(x - bw / 2, top, bw, h);
+    if (i1 - i0 + 1 > plot.width) {
+      // Denser than the pixel grid: one 1px stick per column spanning the
+      // column's extremes, so spikes survive and the cost is O(width) paths.
+      let col = Math.floor(rc.timeToX(d[i0].time));
+      let hi = -Infinity;
+      let lo = Infinity;
+      for (let i = i0; i <= i1 + 1; i++) {
+        const c = i <= i1 ? Math.floor(rc.timeToX(d[i].time)) : NaN;
+        if (c !== col) {
+          if (hi >= base) stick(pos, col, 1, hi);
+          if (lo < base) stick(neg, col, 1, lo);
+          col = c;
+          hi = -Infinity;
+          lo = Infinity;
+        }
+        if (i <= i1) {
+          const v = d[i].value;
+          if (v > hi) hi = v;
+          if (v < lo) lo = v;
+        }
+      }
+    } else {
+      const bw = Math.max(1, Math.min(rc.pixelsPerPoint * this.barWidthFraction, 48));
+      const thin = bw <= 1.25;
+      for (let i = i0; i <= i1; i++) {
+        const p = d[i];
+        const x = rc.timeToX(p.time);
+        if (thin) stick(p.value >= base ? pos : neg, Math.round(x), 1, p.value);
+        else stick(p.value >= base ? pos : neg, x - bw / 2, bw, p.value);
       }
     }
+    ctx.fillStyle = this.positiveColor;
+    ctx.fill(pos);
+    ctx.fillStyle = this.negativeColor;
+    ctx.fill(neg);
   }
 }
 
@@ -452,6 +498,41 @@ export class CandlestickSeries extends Series {
     return this;
   }
 
+  /** Plain points become flat bars (open = high = low = close = value). */
+  override setData(data: DataPoint[]): this {
+    return this.setBars(data.map((p) => flatBar(p.time, p.value)));
+  }
+
+  /**
+   * Streaming update that keeps `bars` and `data` in sync. An `OhlcPoint`
+   * appends a bar or replaces the bar with the same time; a plain `DataPoint`
+   * is treated as a tick: it updates the close (and extends high / low) of the
+   * bar at that time, or starts a new flat bar.
+   */
+  override update(point: DataPoint | OhlcPoint): this {
+    let bar: OhlcPoint;
+    if ('close' in point) {
+      bar = point;
+    } else {
+      const i = lowerBound(this.bars, point.time);
+      const cur = i < this.bars.length && this.bars[i].time === point.time ? this.bars[i] : null;
+      bar = cur
+        ? { ...cur, close: point.value, high: Math.max(cur.high, point.value), low: Math.min(cur.low, point.value) }
+        : flatBar(point.time, point.value);
+    }
+    const i = upsertSorted(this.bars, bar);
+    const p = { time: bar.time, value: bar.close };
+    if (this.data.length === this.bars.length) this.data[i] = p;
+    else this.data.splice(i, 0, p);
+    this.host?.onSeriesDataChanged();
+    return this;
+  }
+
+  /** Append / replace one OHLC bar (alias of `update` for bars). */
+  updateBar(bar: OhlcPoint): this {
+    return this.update(bar);
+  }
+
   override lowAt(index: number): number {
     return this.bars[index]?.low ?? this.data[index].value;
   }
@@ -467,60 +548,95 @@ export class CandlestickSeries extends Series {
   }
 
   draw(rc: RenderContext): void {
-    const { ctx } = rc;
+    const { ctx, plot } = rc;
     const [i0, i1] = this.visibleRange(rc.timeMin, rc.timeMax);
-    if (i1 < i0) return;
-    let bw = rc.pixelsPerPoint * this.barWidthFraction;
-    bw = Math.max(1, Math.min(bw, 18));
-    const half = Math.max(1, bw / 2);
-    const thin = this.thinBars || bw <= 1.25;
+    if (i1 < i0 || i1 >= this.bars.length) return;
+    const bars = this.bars;
+    // Marks are grouped into one path per colour (wicks, then bodies, then
+    // strokes): a handful of fill / stroke calls per frame, not several per bar.
+    const wicks = new Map<string, Path2D>();
+    const bodies = new Map<string, Path2D>();
+    const strokes = new Map<string, Path2D>();
 
-    for (let i = i0; i <= i1; i++) {
-      const b = this.bars[i];
-      if (!b) continue;
-      const xc = Math.round(rc.timeToX(b.time)) + 0.5;
-      const yH = rc.valueToY(b.high);
-      const yL = rc.valueToY(b.low);
-      const yO = rc.valueToY(b.open);
-      const yC = rc.valueToY(b.close);
-      const up = b.close >= b.open;
-      const col = b.color ?? (up ? this.upColor : this.downColor);
-
-      if (this.style === 'bar') {
-        ctx.strokeStyle = col;
-        ctx.lineWidth = thin ? 1 : 1.5;
-        ctx.beginPath();
-        ctx.moveTo(xc, yH);
-        ctx.lineTo(xc, yL);
-        if (this.openVisible) {
-          ctx.moveTo(xc - half, yO);
-          ctx.lineTo(xc, yO);
+    if (i1 - i0 + 1 > plot.width) {
+      // Denser than the pixel grid: one high-low stick per pixel column,
+      // coloured by the column's net move (first open -> last close).
+      let col = Math.floor(rc.timeToX(bars[i0].time));
+      let hi = -Infinity;
+      let lo = Infinity;
+      let open = bars[i0].open;
+      let close = open;
+      for (let i = i0; i <= i1 + 1; i++) {
+        const c = i <= i1 ? Math.floor(rc.timeToX(bars[i].time)) : NaN;
+        if (c !== col) {
+          const yH = rc.valueToY(hi);
+          const yL = rc.valueToY(lo);
+          const color = close >= open ? this.upColor : this.downColor;
+          pathFor(bodies, color).rect(col, Math.min(yH, yL), 1, Math.max(1, Math.abs(yL - yH)));
+          if (i > i1) break;
+          col = c;
+          hi = -Infinity;
+          lo = Infinity;
+          open = bars[i].open;
         }
-        ctx.moveTo(xc, yC);
-        ctx.lineTo(xc + half, yC);
-        ctx.stroke();
-      } else {
-        ctx.strokeStyle = up ? this.wickUpColor : this.wickDownColor;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(xc, yH);
-        ctx.lineTo(xc, yL);
-        ctx.stroke();
+        const b = bars[i];
+        if (b.high > hi) hi = b.high;
+        if (b.low < lo) lo = b.low;
+        close = b.close;
+      }
+    } else {
+      const bw = Math.max(1, Math.min(rc.pixelsPerPoint * this.barWidthFraction, 18));
+      const half = Math.max(1, bw / 2);
+      const thin = this.thinBars || bw <= 1.25;
+      ctx.lineWidth = this.style === 'bar' && !thin ? 1.5 : 1;
+      for (let i = i0; i <= i1; i++) {
+        const b = bars[i];
+        const xr = Math.round(rc.timeToX(b.time));
+        const xc = xr + 0.5;
+        const yH = rc.valueToY(b.high);
+        const yL = rc.valueToY(b.low);
+        const yO = rc.valueToY(b.open);
+        const yC = rc.valueToY(b.close);
+        const up = b.close >= b.open;
+        const col = b.color ?? (up ? this.upColor : this.downColor);
 
-        const top = Math.min(yO, yC);
-        const h = Math.max(1, Math.abs(yC - yO));
-        ctx.fillStyle = col;
-        if (thin) {
-          ctx.fillRect(Math.round(xc), top, 1, h);
+        if (this.style === 'bar') {
+          const path = pathFor(strokes, col);
+          path.moveTo(xc, yH);
+          path.lineTo(xc, yL);
+          if (this.openVisible) {
+            path.moveTo(xc - half, yO);
+            path.lineTo(xc, yO);
+          }
+          path.moveTo(xc, yC);
+          path.lineTo(xc + half, yC);
         } else {
-          ctx.fillRect(xc - half, top, bw, h);
-          if (this.borderVisible) {
-            ctx.strokeStyle = col;
-            ctx.lineWidth = 1;
-            ctx.strokeRect(xc - half, top, bw, h);
+          const wick = up ? this.wickUpColor : this.wickDownColor;
+          pathFor(wicks, wick).rect(xr, Math.min(yH, yL), 1, Math.abs(yL - yH));
+          const top = Math.min(yO, yC);
+          const h = Math.max(1, Math.abs(yC - yO));
+          if (thin) {
+            pathFor(bodies, col).rect(xr, top, 1, h);
+          } else {
+            pathFor(bodies, col).rect(xc - half, top, bw, h);
+            if (this.borderVisible) pathFor(strokes, col).rect(xc - half, top, bw, h);
           }
         }
       }
     }
+    for (const group of [wicks, bodies]) {
+      for (const [color, path] of group) {
+        ctx.fillStyle = color;
+        ctx.fill(path);
+      }
+    }
+    for (const [color, path] of strokes) {
+      ctx.strokeStyle = color;
+      ctx.stroke(path);
+    }
   }
+}
+
+function flatBar(time: Time, value: number): OhlcPoint {
+  return { time, open: value, high: value, low: value, close: value };
 }

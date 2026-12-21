@@ -19,6 +19,7 @@ import type {
   RenderContext,
   SeriesHost,
   Time,
+  TimeRange,
 } from './types';
 import { resolveOptions, deepMerge } from './defaults';
 import { generateTimeTicks, formatCrosshairTime } from './time';
@@ -77,7 +78,9 @@ interface PillSegment {
 
 interface DragState {
   active: boolean;
+  /** True once the press has travelled past `panThreshold` and is panning. */
   moved: boolean;
+  pointerId: number;
   startX: number;
   startY: number;
   fromAtStart: Time;
@@ -119,14 +122,23 @@ export class Chart {
   private dataMin = 0;
   private dataMax = 1;
   private medianDt = 86_400;
+  private hasPoints = false;
 
   // Cached scales from the last main render (used by the overlay).
   private rc: RenderContext | null = null;
 
   private drag: DragState = {
-    active: false, moved: false, startX: 0, startY: 0, fromAtStart: 0, toAtStart: 0,
+    active: false, moved: false, pointerId: -1, startX: 0, startY: 0, fromAtStart: 0, toAtStart: 0,
   };
   private hover: HoverState = { active: false, x: 0, y: 0 };
+  private cursor = '';
+
+  private readonly resetButton: HTMLButtonElement;
+  private readonly wheelHint: HTMLDivElement;
+  private wheelHintTimer = 0;
+  private readonly rangeListeners = new Set<(range: TimeRange) => void>();
+  private lastEmittedRange: TimeRange | null = null;
+  private dprQuery: MediaQueryList | null = null;
 
   private mainDirty = true;
   private overlayDirty = true;
@@ -138,6 +150,7 @@ export class Chart {
     invalidateMain: () => { this.invalidateMain(); },
     invalidateOverlay: () => { this.invalidateOverlay(); },
     onSeriesDataChanged: () => { this.onSeriesDataChanged(); },
+    onSeriesOptionsChanged: () => { this.syncLegend(); },
   };
 
   constructor(container: HTMLElement, options?: ChartOptionsInput) {
@@ -165,6 +178,10 @@ export class Chart {
     );
     container.appendChild(this.legend.element);
 
+    this.resetButton = this.createResetButton();
+    this.wheelHint = this.createWheelHint();
+    this.applyControlStyles();
+
     this.attachEvents();
     this.measure();
 
@@ -189,20 +206,48 @@ export class Chart {
   }
 
   private measure(): void {
-    const rect = this.container.getBoundingClientRect();
-    const w = Math.max(0, Math.floor(rect.width));
-    const h = Math.max(0, Math.floor(rect.height));
-    this.dpr = window.devicePixelRatio || 1;
+    if (this.destroyed) return;
+    // The canvases fill the container's padding box (`inset: 0`), so size the
+    // backing store from clientWidth/Height. getBoundingClientRect() would
+    // include borders and make the browser resample every frame (blurry).
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    const dpr = window.devicePixelRatio || 1;
+    this.watchDevicePixelRatio(dpr);
+    if (w === this.cssWidth && h === this.cssHeight && dpr === this.dpr) return;
+    this.dpr = dpr;
     this.cssWidth = w;
     this.cssHeight = h;
     for (const c of [this.mainCanvas, this.overlayCanvas]) {
-      c.width = Math.round(w * this.dpr);
-      c.height = Math.round(h * this.dpr);
+      c.width = Math.round(w * dpr);
+      c.height = Math.round(h * dpr);
     }
-    this.mainCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.overlayCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.invalidateMain();
+    this.mainCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // Resizing cleared both canvases. Repaint now — ResizeObserver callbacks
+    // run between layout and paint — rather than on the next animation frame,
+    // which would let one blank frame reach the screen (flicker).
+    this.mainDirty = true;
+    this.overlayDirty = true;
+    if (this.frameHandle) {
+      cancelAnimationFrame(this.frameHandle);
+      this.frameHandle = 0;
+    }
+    this.frame();
   }
+
+  /** Re-measure when the device pixel ratio changes (browser zoom, moving the
+   *  window to another monitor) even if the container's CSS size doesn't. */
+  private watchDevicePixelRatio(dpr: number): void {
+    if (this.dprQuery?.media === `(resolution: ${dpr}dppx)`) return;
+    this.dprQuery?.removeEventListener('change', this.onDevicePixelRatioChange);
+    this.dprQuery = typeof window.matchMedia === 'function'
+      ? window.matchMedia(`(resolution: ${dpr}dppx)`)
+      : null;
+    this.dprQuery?.addEventListener('change', this.onDevicePixelRatioChange);
+  }
+
+  private onDevicePixelRatioChange = (): void => { this.measure(); };
 
   private plotRect(): PlotRect {
     const { layout, valueAxis, timeAxis } = this.options;
@@ -244,16 +289,20 @@ export class Chart {
   applyOptions(input: ChartOptionsInput): void {
     this.options = deepMerge(this.options, input);
     this.container.style.background = this.options.layout.background;
+    this.legend?.applyOptions(this.options.layout, this.options.legend, this.options.title);
+    this.applyControlStyles();
+    this.updateResetButton();
     this.invalidateMain();
   }
 
   private registerSeries(s: Series): Series {
+    if (this.series.some((x) => x.id === s.id)) {
+      throw new Error(`spark-charts: a series with id "${s.id}" already exists`);
+    }
     s.attach(this.host);
     this.series.push(s);
     this.legend?.addSeries(s.id, s.title, s.color, s.visible);
-    this.recomputeExtent();
-    if (this.timeFrom == null) this.fitContent();
-    else this.invalidateMain();
+    this.onSeriesDataChanged();
     return s;
   }
 
@@ -261,10 +310,11 @@ export class Chart {
     const id = typeof target === 'string' ? target : target.id;
     const idx = this.series.findIndex((s) => s.id === id);
     if (idx < 0) return;
-    this.series.splice(idx, 1);
+    const [removed] = this.series.splice(idx, 1);
+    removed.attach(null);
     this.legend?.removeSeries(id);
-    this.recomputeExtent();
-    this.invalidateMain();
+    // Re-fit (auto-fit mode) or re-clamp (user range) to the remaining data.
+    this.onSeriesDataChanged();
   }
 
   getSeries(): readonly Series[] {
@@ -273,18 +323,18 @@ export class Chart {
 
   private toggleSeries(id: string): void {
     const s = this.series.find((x) => x.id === id);
-    if (!s) return;
-    s.setVisible(!s.visible);
-    this.legend?.setActive(id, s.visible);
+    s?.setVisible(!s.visible);
   }
 
   private clearSeries(): void {
     const anyVisible = this.series.some((s) => s.visible);
-    for (const s of this.series) {
-      s.visible = !anyVisible;
-      this.legend?.setActive(s.id, s.visible);
-    }
+    for (const s of this.series) s.visible = !anyVisible;
+    this.syncLegend();
     this.invalidateMain();
+  }
+
+  private syncLegend(): void {
+    for (const s of this.series) this.legend?.updateSeries(s.id, s.title, s.color, s.visible);
   }
 
   // --- public API: thresholds ---------------------------------------------
@@ -325,44 +375,88 @@ export class Chart {
   /** Show the whole data range and resume auto-fitting on data changes. */
   fitContent(): void {
     this.recomputeExtent();
-    if (this.dataMax > this.dataMin) {
-      this.timeFrom = this.dataMin;
-      this.timeTo = this.dataMax;
-    } else {
-      this.timeFrom = this.dataMin;
-      this.timeTo = this.dataMin + this.medianDt * 10;
-    }
+    const full = this.fullRange();
     this.userRange = false;
-    this.invalidateMain();
+    this.setWindow(full.from, full.to);
   }
 
+  /**
+   * Show [from, to] and stop auto-fitting. Called before any data exists (e.g.
+   * restoring a saved view), the window is kept as-is and only clamped once
+   * data arrives.
+   */
   setVisibleRange(from: Time, to: Time): void {
-    if (to <= from) return;
-    const c = this.clampDomain(from, to, false);
-    this.timeFrom = c.from;
-    this.timeTo = c.to;
+    if (!(to > from) || !isFinite(from) || !isFinite(to)) return;
     this.userRange = true;
-    this.invalidateMain();
+    const c = this.hasPoints ? this.clampWindow(from, to) : { from, to };
+    this.setWindow(c.from, c.to);
   }
 
-  getVisibleRange(): { from: Time; to: Time } | null {
+  getVisibleRange(): TimeRange | null {
     return this.timeFrom == null || this.timeTo == null
       ? null
       : { from: this.timeFrom, to: this.timeTo };
+  }
+
+  /** False once the user (or `setVisibleRange`) moved the view off auto-fit. */
+  isAutoFit(): boolean {
+    return !this.userRange;
+  }
+
+  /** Call `listener` whenever the visible window changes (pan, zoom, fit, data). */
+  subscribeVisibleRangeChange(listener: (range: TimeRange) => void): void {
+    this.rangeListeners.add(listener);
+  }
+
+  unsubscribeVisibleRangeChange(listener: (range: TimeRange) => void): void {
+    this.rangeListeners.delete(listener);
+  }
+
+  private setWindow(from: Time, to: Time): void {
+    this.timeFrom = from;
+    this.timeTo = to;
+    this.updateResetButton();
+    this.invalidateMain();
+    const prev = this.lastEmittedRange;
+    if (prev && prev.from === from && prev.to === to) return;
+    this.lastEmittedRange = { from, to };
+    for (const listener of [...this.rangeListeners]) listener({ from, to });
+  }
+
+  /** Apply a pan / zoom result; a no-op leaves auto-fit untouched. */
+  private applyUserWindow(c: TimeRange): void {
+    if (c.from === this.timeFrom && c.to === this.timeTo) return;
+    // Zooming all the way out is the same as a reset: resume auto-fit.
+    const full = this.fullRange();
+    const eps = (full.to - full.from) * 1e-9;
+    this.userRange = c.from > full.from + eps || c.to < full.to - eps;
+    this.setWindow(c.from, c.to);
+  }
+
+  /**
+   * The auto-fit window: all data plus half a sample of padding per side, so
+   * edge bars aren't half-clipped and a single point sits mid-plot.
+   */
+  private fullRange(): TimeRange {
+    if (this.dataMax > this.dataMin) {
+      const pad = this.medianDt / 2;
+      return { from: this.dataMin - pad, to: this.dataMax + pad };
+    }
+    return { from: this.dataMin - this.medianDt * 5, to: this.dataMin + this.medianDt * 5 };
   }
 
   // --- data extent ---------------------------------------------------------
 
   private onSeriesDataChanged(): void {
     this.recomputeExtent();
-    if (this.userRange && this.timeFrom != null && this.timeTo != null) {
-      // Keep the user's window, just nudge it back inside the new data bounds.
-      const c = this.clampDomain(this.timeFrom, this.timeTo, false);
-      this.timeFrom = c.from;
-      this.timeTo = c.to;
-      this.invalidateMain();
-    } else {
+    if (!this.userRange) {
       this.fitContent();
+    } else if (this.hasPoints && this.timeFrom != null && this.timeTo != null) {
+      // Keep the user's window, just nudge it back inside the new data bounds.
+      const c = this.clampWindow(this.timeFrom, this.timeTo);
+      this.setWindow(c.from, c.to);
+    } else {
+      this.invalidateMain();
     }
   }
 
@@ -380,7 +474,8 @@ export class Chart {
         primary = s;
       }
     }
-    if (!isFinite(mn)) {
+    this.hasPoints = isFinite(mn);
+    if (!this.hasPoints) {
       this.dataMin = 0;
       this.dataMax = 1;
       this.medianDt = 86_400;
@@ -481,11 +576,14 @@ export class Chart {
 
   private computeValueDomain(from: Time, to: Time): { min: number; max: number } {
     const o = this.options.valueAxis;
+    // autoScale fits the visible window; otherwise the full data range.
+    const qFrom = o.autoScale ? from : -Infinity;
+    const qTo = o.autoScale ? to : Infinity;
     let mn = Infinity;
     let mx = -Infinity;
     for (const s of this.series) {
       if (!s.visible || s.data.length === 0) continue;
-      const [i0, i1] = s.visibleRange(from, to);
+      const [i0, i1] = s.visibleRange(qFrom, qTo);
       for (let i = i0; i <= i1; i++) {
         const lo = s.lowAt(i);
         const hi = s.highAt(i);
@@ -507,7 +605,8 @@ export class Chart {
       mn = 0;
       mx = 1;
     }
-    if (mn === mx) {
+    // Treat float-noise spans (e.g. 1 vs 1 + 2^-52) as flat.
+    if (mx - mn <= Math.max(Math.abs(mn), Math.abs(mx)) * 1e-12) {
       mn -= 1;
       mx += 1;
     }
@@ -602,6 +701,7 @@ export class Chart {
     // Axis labels.
     this.drawValueAxis(ctx, vTicks);
     this.drawTimeAxis(ctx, timeTicks, span);
+    this.layoutControls(plot);
 
     // Threshold pills (in front of the series).
     for (const t of this.thresholds) {
@@ -627,10 +727,11 @@ export class Chart {
     const onRight = o.valueAxis.side === 'right';
     ctx.textAlign = onRight ? 'left' : 'right';
     const x = onRight ? plot.right + 8 : plot.left - 8;
+    const step = ticks.length > 1 ? ticks[1] - ticks[0] : undefined;
     for (const v of ticks) {
       const y = rc.valueToY(v);
       if (y < plot.top - 1 || y > plot.bottom + 1) continue;
-      ctx.fillText(o.valueAxis.format(v), x, y);
+      ctx.fillText(o.valueAxis.format(v, step), x, y);
     }
   }
 
@@ -719,20 +820,29 @@ export class Chart {
     // ('none').
     const pin = o.crosshair.pinLastValue;
     const valueLabel = o.crosshair.valueLabel;
+    // A series only reports a value under the crosshair inside its own data
+    // range; past its ends (it started later / stopped earlier) it shows none,
+    // instead of passing off its nearest point as the value at that time.
+    const tol = this.medianDt / 2;
     for (const s of this.series) {
       if (!s.visible || s.data.length === 0) continue;
       const fmt = s.valueFormat ?? o.valueAxis.format;
       const lastP = s.data[s.data.length - 1];
-      const snapIdx = hovering && snapTime != null ? s.nearestIndex(snapTime) : s.data.length - 1;
+      let snapIdx = s.data.length - 1;
+      let inRange = true;
+      if (hovering && snapTime != null) {
+        snapIdx = s.nearestIndex(snapTime);
+        inRange = snapTime >= s.data[0].time - tol && snapTime <= lastP.time + tol;
+      }
       const snapP = s.data[snapIdx];
 
       // The legend mirrors the value under the crosshair (or the last value
       // when idle).
-      this.legend?.setValue(s.id, fmt(snapP.value));
+      this.legend?.setValue(s.id, inRange ? fmt(snapP.value) : '—');
 
       // Crosshair marker dot, and — in 'marker' mode — a value pill that floats
       // beside it and rides the crosshair across the canvas.
-      if (hovering) {
+      if (hovering && inRange) {
         const mx = rc.timeToX(snapP.time);
         const my = rc.valueToY(snapP.value);
         const onPlot = my >= plot.top - PILL_H && my <= plot.bottom + PILL_H;
@@ -745,8 +855,8 @@ export class Chart {
 
       // Colored value pill: pinned at the last value (pinLastValue) or following
       // the crosshair (legacy).
-      const coloredP = pin ? lastP : snapP;
-      if (s.lastValueVisible || (!pin && hovering)) {
+      const coloredP = pin || !inRange ? lastP : snapP;
+      if (s.lastValueVisible || (!pin && hovering && inRange)) {
         const cy = rc.valueToY(coloredP.value);
         if (cy >= plot.top - PILL_H && cy <= plot.bottom + PILL_H) {
           const valTxt = fmt(coloredP.value);
@@ -757,7 +867,7 @@ export class Chart {
 
       // 'axis' mode: a neutral crosshair pill docked on the value axis at the
       // snapped value.
-      if (pin && hovering && valueLabel === 'axis') {
+      if (pin && hovering && inRange && valueLabel === 'axis') {
         const sy = rc.valueToY(snapP.value);
         if (sy >= plot.top - PILL_H && sy <= plot.bottom + PILL_H) {
           this.drawPill(
@@ -899,18 +1009,26 @@ export class Chart {
   }
 
   // --- interaction ---------------------------------------------------------
+  //
+  // Gestures are "cooperative" by default (like Google Maps / Mapbox): a plain
+  // wheel scrolls the page and a hint explains how to zoom; Ctrl/⌘ + wheel or a
+  // trackpad pinch (which browsers deliver as Ctrl + wheel) zooms; a sideways
+  // swipe pans. A press must travel `panThreshold` px horizontally before it
+  // pans, so clicks never nudge the view, and touch leaves vertical swipes to
+  // the page.
 
   private attachEvents(): void {
     const el = this.overlayCanvas;
     el.style.pointerEvents = 'auto';
-    el.style.touchAction = 'none';
     el.addEventListener('pointerdown', this.onPointerDown);
     el.addEventListener('pointermove', this.onPointerMove);
     el.addEventListener('pointerup', this.onPointerUp);
-    el.addEventListener('pointerleave', this.clearHover);
+    el.addEventListener('pointercancel', this.onPointerCancel);
+    el.addEventListener('lostpointercapture', this.onLostPointerCapture);
+    el.addEventListener('pointerleave', this.onPointerLeave);
     el.addEventListener('wheel', this.onWheel, { passive: false });
     el.addEventListener('dblclick', this.onDoubleClick);
-    window.addEventListener('blur', this.clearHover);
+    window.addEventListener('blur', this.onWindowBlur);
     document.addEventListener('mouseleave', this.clearHover);
   }
 
@@ -924,49 +1042,117 @@ export class Chart {
     return x >= p.left && x <= p.right && y >= p.top && y <= p.bottom;
   }
 
+  private setCursor(cursor: string): void {
+    if (this.cursor === cursor) return;
+    this.cursor = cursor;
+    this.overlayCanvas.style.cursor = cursor;
+  }
+
+  private setHover(x: number, y: number): void {
+    this.hover = { active: this.insidePlot(x, y), x, y };
+    this.invalidateOverlay();
+  }
+
   private onPointerDown = (e: PointerEvent): void => {
-    if (e.button !== 0 || this.timeFrom == null || this.timeTo == null) return;
-    this.overlayCanvas.setPointerCapture(e.pointerId);
+    if (this.drag.active) {
+      // A second finger: not a one-finger pan any more (let the browser pinch).
+      this.endDrag();
+      return;
+    }
+    if (e.button !== 0) return;
     const { x, y } = this.localPoint(e);
+    const touch = e.pointerType === 'touch';
+    if (touch) this.setHover(x, y);
+    const ia = this.options.interaction;
+    if (this.timeFrom == null || this.timeTo == null || !(touch ? ia.touchPan : ia.dragPan)) return;
     this.drag = {
       active: true,
       moved: false,
+      pointerId: e.pointerId,
       startX: x,
       startY: y,
       fromAtStart: this.timeFrom,
       toAtStart: this.timeTo,
     };
+    // Touch pointers are captured implicitly.
+    if (!touch) this.overlayCanvas.setPointerCapture(e.pointerId);
   };
 
   private onPointerMove = (e: PointerEvent): void => {
     const { x, y } = this.localPoint(e);
-    if (this.drag.active) {
-      const dx = x - this.drag.startX;
-      if (Math.abs(dx) + Math.abs(y - this.drag.startY) > 2) this.drag.moved = true;
-      if (this.drag.moved) {
-        this.hover.active = false;
-        this.overlayCanvas.style.cursor = 'grabbing';
-        this.panBy(dx);
+    const d = this.drag;
+    if (d.active) {
+      if (e.pointerId !== d.pointerId) return;
+      if (e.pointerType !== 'touch' && (e.buttons & 1) === 0) {
+        // The button was released without a pointerup reaching us (context
+        // menu, OS gesture, alert…): stop, rather than pan on plain hover.
+        this.endDrag();
+      } else {
+        if (!d.moved) {
+          const adx = Math.abs(x - d.startX);
+          const ady = Math.abs(y - d.startY);
+          const threshold = this.options.interaction.panThreshold;
+          if (adx >= threshold && adx >= ady) {
+            // Start panning from here so the view doesn't jump by the threshold.
+            d.moved = true;
+            d.startX = x;
+            d.fromAtStart = this.timeFrom ?? d.fromAtStart;
+            d.toAtStart = this.timeTo ?? d.toAtStart;
+            this.hover.active = false;
+            this.setCursor('grabbing');
+          } else if (e.pointerType === 'touch' && ady >= threshold && ady > adx) {
+            // A mostly-vertical swipe is a page scroll: never pan on its wobble.
+            this.endDrag();
+            return;
+          }
+        }
+        if (d.moved) this.panTo(x - d.startX);
+        return;
       }
-      return;
     }
-    this.overlayCanvas.style.cursor = 'crosshair';
-    this.hover = { active: this.insidePlot(x, y), x, y };
-    this.invalidateOverlay();
+    if (e.pointerType === 'touch') return;
+    this.setCursor('crosshair');
+    this.setHover(x, y);
   };
 
   private onPointerUp = (e: PointerEvent): void => {
-    if (this.overlayCanvas.hasPointerCapture(e.pointerId)) {
-      this.overlayCanvas.releasePointerCapture(e.pointerId);
-    }
-    const wasDrag = this.drag.moved;
-    this.drag.active = false;
-    this.drag.moved = false;
-    this.overlayCanvas.style.cursor = 'crosshair';
+    if (!this.drag.active || e.pointerId !== this.drag.pointerId) return;
+    this.endDrag();
     const { x, y } = this.localPoint(e);
-    this.hover = { active: this.insidePlot(x, y), x, y };
-    if (!wasDrag) this.invalidateOverlay();
+    this.setHover(x, y);
   };
+
+  private onPointerCancel = (e: PointerEvent): void => {
+    if (this.drag.active && e.pointerId === this.drag.pointerId) this.endDrag();
+    this.clearHover();
+  };
+
+  private onLostPointerCapture = (e: PointerEvent): void => {
+    if (this.drag.active && e.pointerId === this.drag.pointerId) this.endDrag();
+  };
+
+  // Touch pointers "leave" as soon as the finger lifts; keep the crosshair a
+  // tap placed until the next interaction.
+  private onPointerLeave = (e: PointerEvent): void => {
+    if (e.pointerType !== 'touch') this.clearHover();
+  };
+
+  private onWindowBlur = (): void => {
+    this.endDrag();
+    this.clearHover();
+  };
+
+  private endDrag(): void {
+    const d = this.drag;
+    if (!d.active) return;
+    d.active = false;
+    d.moved = false;
+    if (this.overlayCanvas.hasPointerCapture(d.pointerId)) {
+      this.overlayCanvas.releasePointerCapture(d.pointerId);
+    }
+    this.setCursor('crosshair');
+    this.invalidateOverlay();
+  }
 
   // Clears the crosshair. Bound to the canvas `pointerleave` AND to window
   // `blur` / document `mouseleave`, because those last two fire when the pointer
@@ -980,66 +1166,183 @@ export class Chart {
   };
 
   private onWheel = (e: WheelEvent): void => {
-    if (this.timeFrom == null || this.timeTo == null || !this.rc) return;
+    const mode = this.options.interaction.wheel;
+    if (mode === 'none' || this.timeFrom == null || this.timeTo == null || !this.rc) return;
+    // Normalise to pixels: Firefox reports mouse wheels in lines.
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? Math.max(1, this.cssHeight) : 1;
+    const dx = e.deltaX * unit;
+    const dy = e.deltaY * unit;
+    const zoomKey = e.ctrlKey || e.metaKey;
+    if (!zoomKey && Math.abs(dx) > Math.abs(dy)) {
+      // Sideways swipe / Shift + wheel pans. Always consumed, so a swipe that
+      // hits the data edge can't turn into browser back/forward navigation.
+      e.preventDefault();
+      const span = this.timeTo - this.timeFrom;
+      const dt = (dx / Math.max(1, this.rc.plot.width)) * span;
+      this.applyUserWindow(this.clampWindow(this.timeFrom + dt, this.timeTo + dt));
+      return;
+    }
+    if (dy === 0 || !(this.options.zoomSpeed > 1)) return;
+    if (mode === 'cooperative' && !zoomKey) {
+      this.showWheelHint();
+      return; // let the page scroll
+    }
     e.preventDefault();
     const { x, y } = this.localPoint(e);
-    const speed = this.options.zoomSpeed;
-    const factor = e.deltaY > 0 ? speed : 1 / speed;
-    const tCursor = this.xToTime(clamp(x, this.rc.plot.left, this.rc.plot.right));
-    const from = tCursor - (tCursor - this.timeFrom) * factor;
-    const to = tCursor + (this.timeTo - tCursor) * factor;
-    const c = this.clampDomain(from, to, false);
-    this.timeFrom = c.from;
-    this.timeTo = c.to;
-    this.userRange = true;
+    this.zoomAt(x, dy);
     this.hover = { active: this.insidePlot(x, y), x, y };
-    this.invalidateMain();
   };
 
-  private onDoubleClick = (): void => {
+  /**
+   * Zoom around screen x. A mouse notch zooms one `zoomSpeed` step; smaller
+   * deltas (trackpads, pinch, momentum) zoom proportionally instead of a full
+   * step per event.
+   */
+  private zoomAt(x: number, deltaPx: number): void {
+    const speed = this.options.zoomSpeed;
+    if (this.timeFrom == null || this.timeTo == null || !this.rc) return;
+    const notch = 100 * Math.log(speed);
+    const factor = Math.exp(clamp(deltaPx, -notch, notch) / 100);
+    const plot = this.rc.plot;
+    const anchor = this.xToTime(clamp(x, plot.left, plot.right));
+    const from = anchor - (anchor - this.timeFrom) * factor;
+    const to = anchor + (this.timeTo - anchor) * factor;
+    this.applyUserWindow(this.clampWindow(from, to, anchor));
+  }
+
+  private onDoubleClick = (e: MouseEvent): void => {
+    if (!this.options.interaction.doubleClickReset) return;
+    e.preventDefault();
     this.fitContent();
   };
 
-  private panBy(dxPixels: number): void {
+  private panTo(dxPixels: number): void {
     const plot = this.plotRect();
     const span = this.drag.toAtStart - this.drag.fromAtStart;
     const dt = (dxPixels / Math.max(1, plot.width)) * span;
-    const c = this.clampDomain(this.drag.fromAtStart - dt, this.drag.toAtStart - dt, true);
-    this.timeFrom = c.from;
-    this.timeTo = c.to;
-    this.userRange = true;
-    this.invalidateMain();
+    this.applyUserWindow(this.clampWindow(this.drag.fromAtStart - dt, this.drag.toAtStart - dt));
   }
 
   /**
-   * Keep the window sane. `keepSpan` (panning) shifts the window back into
-   * bounds without resizing it; otherwise (zoom) the span is clamped too.
+   * Keep a window sane: its span within [a few samples, the full extent] and
+   * its edges near the data. When the span has to change (zoom limits),
+   * `anchor` keeps its screen position, so zooming at the limit never pans.
+   * Overscroll past the data is at most 10% of the *view* and shrinks to zero
+   * as the view approaches the full extent, so a fitted chart can't be pushed
+   * sideways and a zoomed-in one can't be dragged into empty space.
    */
-  private clampDomain(from: Time, to: Time, keepSpan: boolean): { from: Time; to: Time } {
-    const dataSpan = Math.max(this.medianDt, this.dataMax - this.dataMin);
+  private clampWindow(from: Time, to: Time, anchor?: Time): TimeRange {
+    const full = this.fullRange();
+    const fullSpan = full.to - full.from;
+    const minSpan = Math.min(fullSpan, Math.max(this.medianDt * 3, fullSpan * 1e-4));
     let span = to - from;
-
-    if (!keepSpan) {
-      const minSpan = Math.max(this.medianDt * 3, dataSpan * 1e-4);
-      const maxSpan = dataSpan;
-      span = clamp(span, minSpan, maxSpan);
+    const clamped = clamp(span, minSpan, fullSpan);
+    if (clamped !== span) {
+      const a = anchor ?? (from + to) / 2;
+      const r = span > 0 ? clamp((a - from) / span, 0, 1) : 0.5;
+      from = a - r * clamped;
+      span = clamped;
     }
-
-    // Allow a small amount of overscroll past the data on each edge.
-    const overscan = dataSpan * 0.04;
-    const lo = this.dataMin - overscan;
-    const hi = this.dataMax + overscan;
-
-    if (from < lo) {
-      from = lo;
-      to = from + span;
-    }
-    if (to > hi) {
-      to = hi;
-      from = to - span;
-    }
+    const over = Math.min(span * 0.1, (fullSpan - span) / 2);
+    const lo = full.from - over;
+    const hi = full.to + over;
     if (from < lo) from = lo;
-    return { from, to: keepSpan ? from + span : Math.max(from + span, to) };
+    if (from + span > hi) from = hi - span;
+    return { from, to: from + span };
+  }
+
+  // --- on-chart controls (reset button, wheel hint) -------------------------
+
+  private createResetButton(): HTMLButtonElement {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = 'Reset';
+    b.title = 'Reset zoom';
+    b.setAttribute('aria-label', 'Reset zoom');
+    Object.assign(b.style, {
+      position: 'absolute',
+      zIndex: '4',
+      display: 'none',
+      transform: 'translate(-50%, -50%)',
+      padding: '2px 8px',
+      border: 'none',
+      borderRadius: '4px',
+      fontSize: '11px',
+      lineHeight: '14px',
+      cursor: 'pointer',
+    } as CSSStyleDeclaration);
+    b.addEventListener('click', () => { this.fitContent(); });
+    this.container.appendChild(b);
+    return b;
+  }
+
+  private createWheelHint(): HTMLDivElement {
+    const h = document.createElement('div');
+    h.setAttribute('aria-hidden', 'true');
+    Object.assign(h.style, {
+      position: 'absolute',
+      zIndex: '5',
+      transform: 'translate(-50%, -50%)',
+      padding: '6px 12px',
+      borderRadius: '6px',
+      background: 'rgba(0, 0, 0, 0.62)',
+      color: '#ffffff',
+      fontSize: '13px',
+      whiteSpace: 'nowrap',
+      pointerEvents: 'none',
+      opacity: '0',
+      transition: 'opacity .18s ease',
+    } as CSSStyleDeclaration);
+    this.container.appendChild(h);
+    return h;
+  }
+
+  private applyControlStyles(): void {
+    const o = this.options;
+    this.overlayCanvas.style.touchAction = o.interaction.touchPan ? 'pan-y pinch-zoom' : 'auto';
+    Object.assign(this.resetButton.style, {
+      fontFamily: o.layout.fontFamily,
+      background: o.crosshair.labelBackground,
+      color: o.crosshair.labelColor,
+    } as CSSStyleDeclaration);
+    this.wheelHint.style.fontFamily = o.layout.fontFamily;
+  }
+
+  private updateResetButton(): void {
+    const show = this.userRange && this.hasPoints && this.options.interaction.resetButton;
+    this.resetButton.style.display = show ? 'block' : 'none';
+  }
+
+  /** Park the reset button in the empty corner where the two axes meet (or
+   *  inside the plot's bottom corner when an axis is hidden), and centre the
+   *  wheel hint over the plot. */
+  private layoutControls(plot: PlotRect): void {
+    const o = this.options;
+    const cornerW = o.valueAxis.visible ? o.valueAxis.width : 0;
+    const cornerH = o.timeAxis.visible ? o.timeAxis.height : 0;
+    const onRight = o.valueAxis.side === 'right';
+    let x: number;
+    let y: number;
+    if (cornerW >= 44 && cornerH >= 18) {
+      x = onRight ? plot.right + cornerW / 2 : plot.left - cornerW / 2;
+      y = plot.bottom + cornerH / 2;
+    } else {
+      x = onRight ? plot.right - 30 : plot.left + 30;
+      y = plot.bottom - 14;
+    }
+    this.resetButton.style.left = `${x}px`;
+    this.resetButton.style.top = `${y}px`;
+    this.wheelHint.style.left = `${(plot.left + plot.right) / 2}px`;
+    this.wheelHint.style.top = `${(plot.top + plot.bottom) / 2}px`;
+  }
+
+  private showWheelHint(): void {
+    const isMac = /Mac|iPhone|iPad/.test(navigator.userAgent);
+    this.wheelHint.textContent =
+      this.options.interaction.wheelHint ?? `Use ${isMac ? '⌘' : 'Ctrl'} + scroll to zoom`;
+    this.wheelHint.style.opacity = '1';
+    clearTimeout(this.wheelHintTimer);
+    this.wheelHintTimer = window.setTimeout(() => { this.wheelHint.style.opacity = '0'; }, 1200);
   }
 
   // --- teardown ------------------------------------------------------------
@@ -1047,17 +1350,25 @@ export class Chart {
   destroy(): void {
     this.destroyed = true;
     if (this.frameHandle) cancelAnimationFrame(this.frameHandle);
+    clearTimeout(this.wheelHintTimer);
     this.resizeObserver?.disconnect();
+    this.dprQuery?.removeEventListener('change', this.onDevicePixelRatioChange);
     const el = this.overlayCanvas;
     el.removeEventListener('pointerdown', this.onPointerDown);
     el.removeEventListener('pointermove', this.onPointerMove);
     el.removeEventListener('pointerup', this.onPointerUp);
-    el.removeEventListener('pointerleave', this.clearHover);
+    el.removeEventListener('pointercancel', this.onPointerCancel);
+    el.removeEventListener('lostpointercapture', this.onLostPointerCapture);
+    el.removeEventListener('pointerleave', this.onPointerLeave);
     el.removeEventListener('wheel', this.onWheel);
     el.removeEventListener('dblclick', this.onDoubleClick);
-    window.removeEventListener('blur', this.clearHover);
+    window.removeEventListener('blur', this.onWindowBlur);
     document.removeEventListener('mouseleave', this.clearHover);
+    for (const s of this.series) s.attach(null);
+    this.rangeListeners.clear();
     this.legend?.destroy();
+    this.resetButton.remove();
+    this.wheelHint.remove();
     this.mainCanvas.remove();
     this.overlayCanvas.remove();
   }

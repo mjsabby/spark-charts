@@ -11,9 +11,39 @@ export interface RGBA {
   a: number;
 }
 
-/** Parse `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)` and `rgba(...)`. */
+/**
+ * Parse any CSS colour. `#hex` and `rgb()/rgba()` are parsed directly; anything
+ * else (named colours, `hsl()`, `rgb(r g b / a)`, …) is normalised through a
+ * canvas context when one is available. Unparseable input yields mid-grey.
+ */
 export function parseColor(c: string): RGBA {
-  c = c.trim();
+  const key = c.trim();
+  const hit = colorCache.get(key);
+  if (hit) return hit;
+  const rgba = parseHexOrRgb(key) ?? parseHexOrRgb(normalizeViaCanvas(key)) ?? { r: 128, g: 128, b: 128, a: 1 };
+  if (colorCache.size > 256) colorCache.clear();
+  colorCache.set(key, rgba);
+  return rgba;
+}
+
+const colorCache = new Map<string, RGBA>();
+let colorCtx: CanvasRenderingContext2D | null | undefined;
+
+function normalizeViaCanvas(c: string): string {
+  if (colorCtx === undefined) {
+    colorCtx = typeof document === 'undefined'
+      ? null
+      : document.createElement('canvas').getContext('2d');
+  }
+  if (!colorCtx) return '';
+  // An invalid colour leaves fillStyle unchanged, so reset to a sentinel first.
+  colorCtx.fillStyle = '#010203';
+  colorCtx.fillStyle = c;
+  const out = colorCtx.fillStyle;
+  return out === '#010203' && c.toLowerCase() !== '#010203' ? '' : out;
+}
+
+function parseHexOrRgb(c: string): RGBA | null {
   if (c[0] === '#') {
     let hex = c.slice(1);
     if (hex.length === 3 || hex.length === 4) {
@@ -22,20 +52,21 @@ export function parseColor(c: string): RGBA {
         .map((x) => x + x)
         .join('');
     }
-    if (hex.length === 6 || hex.length === 8) {
+    if ((hex.length === 6 || hex.length === 8) && /^[0-9a-f]+$/i.test(hex)) {
       const r = parseInt(hex.slice(0, 2), 16);
       const g = parseInt(hex.slice(2, 4), 16);
       const b = parseInt(hex.slice(4, 6), 16);
       const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
       return { r, g, b, a };
     }
+    return null;
   }
-  const m = c.match(/rgba?\(([^)]+)\)/i);
-  if (m) {
-    const p = m[1].split(',').map((s) => parseFloat(s));
-    return { r: p[0] || 0, g: p[1] || 0, b: p[2] || 0, a: p[3] == null ? 1 : p[3] };
-  }
-  return { r: 128, g: 128, b: 128, a: 1 };
+  // Legacy comma syntax only; other forms go through the canvas.
+  const m = /^rgba?\(([^)]+)\)$/i.exec(c);
+  if (!m || !m[1].includes(',')) return null;
+  const p = m[1].split(',').map((s) => parseFloat(s));
+  if (p.length < 3 || p.slice(0, 3).some((x) => !isFinite(x))) return null;
+  return { r: p[0], g: p[1], b: p[2], a: p[3] == null || !isFinite(p[3]) ? 1 : p[3] };
 }
 
 export function withAlpha(color: string, a: number): string {
