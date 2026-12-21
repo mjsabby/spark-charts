@@ -31,8 +31,8 @@ import type {
   LineSeriesOptions,
   Series,
 } from './series';
-import { Legend } from './legend';
-import { clamp, contrastText, roundRectPath, uniqueId } from './utils';
+import { LEGEND_INSET_TOP, Legend } from './legend';
+import { clamp, contrastText, roundRectPath, spreadLabels, uniqueId } from './utils';
 
 export interface ThresholdLineOptions {
   id?: string;
@@ -71,6 +71,22 @@ interface ThresholdLine {
 }
 
 interface PillSegment {
+  text: string;
+  bg: string;
+  fg: string;
+}
+
+/** A pill docked on a value axis, wanting to sit at `y` (the value it marks). */
+interface AxisPill {
+  y: number;
+  segments: PillSegment[];
+  side: AxisSide;
+}
+
+/** A value pill floating beside a crosshair marker at (mx, my). */
+interface FloatingPill {
+  mx: number;
+  my: number;
   text: string;
   bg: string;
   fg: string;
@@ -139,6 +155,13 @@ export class Chart {
   private readonly rangeListeners = new Set<(range: TimeRange) => void>();
   private lastEmittedRange: TimeRange | null = null;
   private dprQuery: MediaQueryList | null = null;
+  // Height of the title + legend block; the plot starts below it.
+  private legendHeight = 0;
+  private legendObserver: ResizeObserver | null = null;
+  // Value ticks from the last main render (labels are drawn on the overlay so
+  // they can make way for the value pills).
+  private vTicks: number[] = [];
+  private ariaLabel = '';
 
   private mainDirty = true;
   private overlayDirty = true;
@@ -171,12 +194,16 @@ export class Chart {
       this.options.layout,
       this.options.legend,
       this.options.title,
+      this.options.crosshair.labelBackground,
       {
         onToggle: (id) => { this.toggleSeries(id); },
         onClear: () => { this.clearSeries(); },
       },
     );
     container.appendChild(this.legend.element);
+    this.legendHeight = this.legend.element.offsetHeight;
+    this.legendObserver = new ResizeObserver(() => { this.onLegendResize(); });
+    this.legendObserver.observe(this.legend.element);
 
     this.resetButton = this.createResetButton();
     this.wheelHint = this.createWheelHint();
@@ -227,6 +254,11 @@ export class Chart {
     // Resizing cleared both canvases. Repaint now — ResizeObserver callbacks
     // run between layout and paint — rather than on the next animation frame,
     // which would let one blank frame reach the screen (flicker).
+    this.renderNow();
+  }
+
+  /** Full synchronous repaint (used from ResizeObserver callbacks). */
+  private renderNow(): void {
     this.mainDirty = true;
     this.overlayDirty = true;
     if (this.frameHandle) {
@@ -234,6 +266,14 @@ export class Chart {
       this.frameHandle = 0;
     }
     this.frame();
+  }
+
+  /** The title / legend block changed height (chips added, wrapped, …). */
+  private onLegendResize(): void {
+    const h = this.legend?.element.offsetHeight ?? 0;
+    if (h === this.legendHeight || this.destroyed) return;
+    this.legendHeight = h;
+    this.renderNow();
   }
 
   /** Re-measure when the device pixel ratio changes (browser zoom, moving the
@@ -254,7 +294,13 @@ export class Chart {
     const axisW = valueAxis.visible ? valueAxis.width : 0;
     const left = layout.padding.left + (valueAxis.side === 'left' ? axisW : 0);
     const right = this.cssWidth - layout.padding.right - (valueAxis.side === 'right' ? axisW : 0);
-    const top = layout.padding.top;
+    const legendBottom = this.options.legend.reserveSpace && this.legendHeight > 0
+      ? LEGEND_INSET_TOP + this.legendHeight + 6
+      : 0;
+    // On a short chart a tall legend would crush the plot; let it float then.
+    const top = legendBottom > this.cssHeight * 0.4
+      ? layout.padding.top
+      : Math.max(layout.padding.top, legendBottom);
     const bottom = this.cssHeight - layout.padding.bottom - (timeAxis.visible ? timeAxis.height : 0);
     return { left, right, top, bottom, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
   }
@@ -289,7 +335,12 @@ export class Chart {
   applyOptions(input: ChartOptionsInput): void {
     this.options = deepMerge(this.options, input);
     this.container.style.background = this.options.layout.background;
-    this.legend?.applyOptions(this.options.layout, this.options.legend, this.options.title);
+    this.legend?.applyOptions(
+      this.options.layout,
+      this.options.legend,
+      this.options.title,
+      this.options.crosshair.labelBackground,
+    );
     this.applyControlStyles();
     this.updateResetButton();
     this.invalidateMain();
@@ -635,7 +686,13 @@ export class Chart {
     const span = rc.timeMax - rc.timeMin;
     const target = Math.max(2, Math.floor(plot.width / o.timeAxis.minTickSpacing));
     const timeTicks = generateTimeTicks(rc.timeMin, rc.timeMax, target, o.timeAxis.timezone);
-    const vTicks = valueTicks(rc.valueMin, rc.valueMax, o.valueAxis.ticks);
+    // Fewer value ticks on short plots so labels never crowd.
+    const vTarget = Math.max(2, Math.min(
+      o.valueAxis.ticks,
+      Math.floor(plot.height / Math.max(1, o.valueAxis.minTickSpacing)),
+    ));
+    const vTicks = valueTicks(rc.valueMin, rc.valueMax, vTarget);
+    this.vTicks = vTicks;
 
     // Grid.
     if (o.grid.visible) {
@@ -698,40 +755,40 @@ export class Chart {
     }
     ctx.restore();
 
-    // Axis labels.
-    this.drawValueAxis(ctx, vTicks);
+    // Value-axis labels and every value pill are drawn on the overlay, where
+    // they're laid out together so pills never pile up or cover labels.
     this.drawTimeAxis(ctx, timeTicks, span);
     this.layoutControls(plot);
-
-    // Threshold pills (in front of the series).
-    for (const t of this.thresholds) {
-      const y = rc.valueToY(t.value);
-      if (y < plot.top - PILL_H || y > plot.bottom + PILL_H) continue;
-      const segs: PillSegment[] = [];
-      if (t.label) segs.push({ text: t.label, bg: t.labelBackground, fg: t.labelColor });
-      if (t.showValuePill) {
-        const txt = t.labelValue ?? o.valueAxis.format(t.value);
-        segs.push({ text: txt, bg: t.valueBackground, fg: t.valueColor });
-      }
-      if (segs.length) this.drawPill(ctx, y, segs, t.side ?? o.valueAxis.side);
-    }
+    this.updateAriaLabel();
   }
 
-  private drawValueAxis(ctx: CanvasRenderingContext2D, ticks: number[]): void {
+  /** Value tick labels, skipping any that a pill or leader line covers. */
+  private drawValueAxis(
+    ctx: CanvasRenderingContext2D,
+    covers: readonly { y0: number; y1: number; x0: number; x1: number }[],
+  ): void {
     const o = this.options;
     if (!o.valueAxis.visible) return;
     const rc = this.rc!;
     const plot = rc.plot;
+    const ticks = this.vTicks;
     ctx.fillStyle = o.layout.textColor;
     ctx.textBaseline = 'middle';
     const onRight = o.valueAxis.side === 'right';
     ctx.textAlign = onRight ? 'left' : 'right';
     const x = onRight ? plot.right + 8 : plot.left - 8;
     const step = ticks.length > 1 ? ticks[1] - ticks[0] : undefined;
+    const half = o.layout.fontSize / 2 + 1;
     for (const v of ticks) {
       const y = rc.valueToY(v);
       if (y < plot.top - 1 || y > plot.bottom + 1) continue;
-      ctx.fillText(o.valueAxis.format(v, step), x, y);
+      const text = o.valueAxis.format(v, step);
+      const w = ctx.measureText(text).width;
+      const lx0 = onRight ? x : x - w;
+      const lx1 = onRight ? x + w : x;
+      const covered = covers.some((c) =>
+        c.y0 < y + half && c.y1 > y - half && c.x0 < lx1 && c.x1 > lx0);
+      if (!covered) ctx.fillText(text, x, y);
     }
   }
 
@@ -818,8 +875,29 @@ export class Chart {
     // crosshair is shown per `crosshair.valueLabel` — floating beside each
     // marker ('marker'), docked on the value axis ('axis'), or legend-only
     // ('none').
+    //
+    // Pills are collected first and laid out together afterwards, so a crowd
+    // of series spreads out instead of stacking into an unreadable pile.
     const pin = o.crosshair.pinLastValue;
     const valueLabel = o.crosshair.valueLabel;
+    const axisPills: AxisPill[] = [];
+    const floating: FloatingPill[] = [];
+    const neutral = (text: string): PillSegment[] =>
+      [{ text, bg: o.crosshair.labelBackground, fg: o.crosshair.labelColor }];
+    const inBand = (y: number): boolean => y >= plot.top - PILL_H && y <= plot.bottom + PILL_H;
+
+    for (const t of this.thresholds) {
+      const y = rc.valueToY(t.value);
+      if (!inBand(y)) continue;
+      const segments: PillSegment[] = [];
+      if (t.label) segments.push({ text: t.label, bg: t.labelBackground, fg: t.labelColor });
+      if (t.showValuePill) {
+        const txt = t.labelValue ?? o.valueAxis.format(t.value);
+        segments.push({ text: txt, bg: t.valueBackground, fg: t.valueColor });
+      }
+      if (segments.length) axisPills.push({ y, segments, side: t.side ?? o.valueAxis.side });
+    }
+
     // A series only reports a value under the crosshair inside its own data
     // range; past its ends (it started later / stopped earlier) it shows none,
     // instead of passing off its nearest point as the value at that time.
@@ -845,11 +923,12 @@ export class Chart {
       if (hovering && inRange) {
         const mx = rc.timeToX(snapP.time);
         const my = rc.valueToY(snapP.value);
-        const onPlot = my >= plot.top - PILL_H && my <= plot.bottom + PILL_H;
         const mc = s.markerColorAt(snapIdx);
-        if (s.crosshairMarkerVisible && onPlot) this.drawMarker(ctx, mx, my, mc);
-        if (pin && valueLabel === 'marker' && onPlot) {
-          this.drawFloatingPill(ctx, mx, my, fmt(snapP.value), mc, contrastText(mc));
+        if (inBand(my)) {
+          if (s.crosshairMarkerVisible) this.drawMarker(ctx, mx, my, mc);
+          if (pin && valueLabel === 'marker') {
+            floating.push({ mx, my, text: fmt(snapP.value), bg: mc, fg: contrastText(mc) });
+          }
         }
       }
 
@@ -857,41 +936,32 @@ export class Chart {
       // the crosshair (legacy).
       const coloredP = pin || !inRange ? lastP : snapP;
       if (s.lastValueVisible || (!pin && hovering && inRange)) {
-        const cy = rc.valueToY(coloredP.value);
-        if (cy >= plot.top - PILL_H && cy <= plot.bottom + PILL_H) {
+        const y = rc.valueToY(coloredP.value);
+        if (inBand(y)) {
           const valTxt = fmt(coloredP.value);
           const text = s.lastValueTitleVisible ? `${s.title}  ${valTxt}` : valTxt;
-          this.drawPill(ctx, cy, [{ text, bg: s.color, fg: contrastText(s.color) }], o.valueAxis.side);
+          axisPills.push({ y, segments: [{ text, bg: s.color, fg: contrastText(s.color) }], side: o.valueAxis.side });
         }
       }
 
       // 'axis' mode: a neutral crosshair pill docked on the value axis at the
       // snapped value.
       if (pin && hovering && inRange && valueLabel === 'axis') {
-        const sy = rc.valueToY(snapP.value);
-        if (sy >= plot.top - PILL_H && sy <= plot.bottom + PILL_H) {
-          this.drawPill(
-            ctx,
-            sy,
-            [{ text: fmt(snapP.value), bg: o.crosshair.labelBackground, fg: o.crosshair.labelColor }],
-            o.valueAxis.side,
-          );
-        }
+        const y = rc.valueToY(snapP.value);
+        if (inBand(y)) axisPills.push({ y, segments: neutral(fmt(snapP.value)), side: o.valueAxis.side });
       }
     }
 
+    // Legacy: a single neutral pill at the cursor's Y.
+    if (hovering && snapTime != null && !pin) {
+      const y = clamp(this.hover.y, plot.top, plot.bottom);
+      axisPills.push({ y, segments: neutral(o.valueAxis.format(this.yToValue(y))), side: o.valueAxis.side });
+    }
+
+    this.drawFloatingPills(ctx, floating);
+    this.drawAxisPills(ctx, axisPills);
+
     if (hovering && snapTime != null) {
-      // Legacy: a single neutral pill at the cursor's Y.
-      if (!pin) {
-        const cy = clamp(this.hover.y, plot.top, plot.bottom);
-        const cv = this.yToValue(cy);
-        this.drawPill(
-          ctx,
-          cy,
-          [{ text: o.valueAxis.format(cv), bg: o.crosshair.labelBackground, fg: o.crosshair.labelColor }],
-          o.valueAxis.side,
-        );
-      }
       // Date readout at the bottom.
       const label = o.timeAxis.crosshairFormat
         ? o.timeAxis.crosshairFormat(snapTime)
@@ -929,23 +999,90 @@ export class Chart {
     ctx.stroke();
   }
 
-  /** Draw one or more adjacent pills anchored to the value axis at height `cy`. */
-  private drawPill(
-    ctx: CanvasRenderingContext2D,
-    cy: number,
-    segments: PillSegment[],
-    side: AxisSide,
-  ): void {
+  /**
+   * Lay out and draw the value-axis pills, then the tick labels they leave
+   * uncovered. Pills on each axis side are spread vertically so none overlap;
+   * one pushed away from its value gets a thin leader line back to it.
+   */
+  private drawAxisPills(ctx: CanvasRenderingContext2D, pills: readonly AxisPill[]): void {
+    const plot = this.rc!.plot;
     const padX = 6;
-    const widths = segments.map((s) => Math.ceil(ctx.measureText(s.text).width) + padX * 2);
-    const total = widths.reduce((a, b) => a + b, 0);
-    // Anchor flush to the canvas edge on the axis side so multi-segment pills
-    // (name + value) are never clipped; they may extend over the plot, which
-    // is the intended look.
     const margin = 2;
-    let x = side === 'right' ? this.cssWidth - margin - total : margin;
-    const y = clamp(Math.round(cy - PILL_H / 2), 1, this.cssHeight - PILL_H - 1);
+    const covers: { y0: number; y1: number; x0: number; x1: number }[] = [];
+    const draws: (() => void)[] = [];
+    for (const side of ['left', 'right'] as const) {
+      const group = pills.filter((p) => p.side === side);
+      if (!group.length) continue;
+      const ys = spreadLabels(
+        group.map((p) => p.y),
+        PILL_H,
+        Math.max(1, plot.top - PILL_H / 2),
+        Math.min(this.cssHeight - 1, plot.bottom + PILL_H / 2),
+      );
+      group.forEach((p, i) => {
+        const widths = p.segments.map((s) => Math.ceil(ctx.measureText(s.text).width) + padX * 2);
+        const total = widths.reduce((a, b) => a + b, 0);
+        // Flush to the canvas edge on the axis side, so multi-segment pills
+        // (name + value) are never clipped; they may extend over the plot.
+        const x0 = side === 'right' ? this.cssWidth - margin - total : margin;
+        const y = ys[i];
+        const edge = side === 'right' ? plot.right : plot.left;
+        const tip = side === 'right' ? Math.max(x0, edge) + 1 : Math.min(x0 + total, edge) - 1;
+        const leader = Math.abs(y - p.y) > 1;
+        if (side === this.options.valueAxis.side) {
+          covers.push({ y0: y - PILL_H / 2, y1: y + PILL_H / 2, x0, x1: x0 + total });
+          if (leader) {
+            covers.push({
+              y0: Math.min(y, p.y), y1: Math.max(y, p.y), x0: Math.min(edge, tip), x1: Math.max(edge, tip),
+            });
+          }
+        }
+        draws.push(() => {
+          if (leader) this.drawLeader(ctx, edge, p.y, tip, y, p.segments[p.segments.length - 1].bg);
+          this.drawPillAt(ctx, x0, y, p.segments, widths);
+        });
+      });
+    }
+    this.drawValueAxis(ctx, covers);
+    for (const draw of draws) draw();
+  }
 
+  /**
+   * The 'marker'-mode pills riding beside the crosshair markers: all on one
+   * side of the markers (right unless that would overflow), spread vertically
+   * so they don't overlap, with leader lines to markers they had to leave.
+   * Skipped when far too crowded to read and the legend already lists them.
+   */
+  private drawFloatingPills(ctx: CanvasRenderingContext2D, pills: readonly FloatingPill[]): void {
+    if (!pills.length) return;
+    const plot = this.rc!.plot;
+    if (pills.length > 1 && plot.height / pills.length < 12 && this.options.legend.visible) return;
+    const padX = 6;
+    const gap = this.options.crosshair.markerRadius + 6;
+    const widths = pills.map((p) => Math.ceil(ctx.measureText(p.text).width) + padX * 2);
+    const rightmost = Math.max(...pills.map((p, i) => p.mx + gap + widths[i]));
+    const onRight = rightmost <= plot.right;
+    const ys = spreadLabels(pills.map((p) => p.my), PILL_H, plot.top + 1, plot.bottom - 1);
+    pills.forEach((p, i) => {
+      const w = widths[i];
+      const x = clamp(onRight ? p.mx + gap : p.mx - gap - w, plot.left + 1, Math.max(plot.left + 1, plot.right - w - 1));
+      const y = ys[i];
+      if (Math.abs(y - p.my) > 1) {
+        this.drawLeader(ctx, p.mx, p.my, onRight ? x : x + w, y, p.bg);
+      }
+      this.drawPillAt(ctx, x, y, [{ text: p.text, bg: p.bg, fg: p.fg }], [w]);
+    });
+  }
+
+  /** Adjacent pill segments starting at x, vertically centred on cy. */
+  private drawPillAt(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    cy: number,
+    segments: readonly PillSegment[],
+    widths: readonly number[],
+  ): void {
+    const y = clamp(Math.round(cy - PILL_H / 2), 1, this.cssHeight - PILL_H - 1);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     for (let i = 0; i < segments.length; i++) {
@@ -959,35 +1096,23 @@ export class Chart {
     }
   }
 
-  /**
-   * A single value pill that floats next to the crosshair marker at (mx, my)
-   * and rides the crosshair. Drawn on the cheap overlay layer (redrawn per
-   * pointer move), so this is essentially free. Prefers the right of the marker
-   * and flips to the left when it would overflow the plot's right edge.
-   */
-  private drawFloatingPill(
+  private drawLeader(
     ctx: CanvasRenderingContext2D,
-    mx: number,
-    my: number,
-    text: string,
-    bg: string,
-    fg: string,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    color: string,
   ): void {
-    const plot = this.rc!.plot;
-    const padX = 6;
-    const w = Math.ceil(ctx.measureText(text).width) + padX * 2;
-    const gap = this.options.crosshair.markerRadius + 6;
-    let x = mx + gap;
-    if (x + w > plot.right) x = mx - gap - w;
-    x = clamp(x, plot.left + 1, Math.max(plot.left + 1, plot.right - w - 1));
-    const y = clamp(Math.round(my - PILL_H / 2), plot.top + 1, plot.bottom - PILL_H - 1);
-    roundRectPath(ctx, x, y, w, PILL_H, 3);
-    ctx.fillStyle = bg;
-    ctx.fill();
-    ctx.fillStyle = fg;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, x + w / 2, y + PILL_H / 2 + 0.5);
+    ctx.save();
+    ctx.globalAlpha = 0.7;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+    ctx.restore();
   }
 
   private drawTimePill(ctx: CanvasRenderingContext2D, cx: number, text: string): void {
@@ -1020,6 +1145,13 @@ export class Chart {
   private attachEvents(): void {
     const el = this.overlayCanvas;
     el.style.pointerEvents = 'auto';
+    // Keyboard + screen readers: the canvas is focusable, described by an
+    // aria-label (title, series, visible dates) and driven by keys.
+    el.tabIndex = 0;
+    el.setAttribute('role', 'img');
+    el.setAttribute('aria-roledescription', 'interactive chart');
+    el.style.outlineOffset = '-2px';
+    el.addEventListener('keydown', this.onKeyDown);
     el.addEventListener('pointerdown', this.onPointerDown);
     el.addEventListener('pointermove', this.onPointerMove);
     el.addEventListener('pointerup', this.onPointerUp);
@@ -1210,6 +1342,56 @@ export class Chart {
     this.applyUserWindow(this.clampWindow(from, to, anchor));
   }
 
+  /**
+   * ← / → pan by a tenth of the view (Shift: half), + / − zoom around the
+   * centre, 0 / Home / Esc reset.
+   */
+  private onKeyDown = (e: KeyboardEvent): void => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (this.timeFrom == null || this.timeTo == null || !this.rc) return;
+    const plot = this.rc.plot;
+    const span = this.timeTo - this.timeFrom;
+    const zoomable = this.options.zoomSpeed > 1;
+    switch (e.key) {
+      case 'ArrowLeft':
+      case 'ArrowRight': {
+        const dt = span * (e.shiftKey ? 0.5 : 0.1) * (e.key === 'ArrowLeft' ? -1 : 1);
+        this.applyUserWindow(this.clampWindow(this.timeFrom + dt, this.timeTo + dt));
+        break;
+      }
+      case '+':
+      case '=':
+        if (zoomable) this.zoomAt((plot.left + plot.right) / 2, -100);
+        break;
+      case '-':
+      case '_':
+        if (zoomable) this.zoomAt((plot.left + plot.right) / 2, 100);
+        break;
+      case '0':
+      case 'Home':
+      case 'Escape':
+        this.fitContent();
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+  };
+
+  private updateAriaLabel(): void {
+    const names = this.series.filter((s) => s.visible).map((s) => s.title);
+    const day = (t: Time): string => (isFinite(t) ? new Date(t * 1000).toISOString().slice(0, 10) : '');
+    let label = this.options.title || 'Chart';
+    if (names.length) label += `: ${names.join(', ')}`;
+    if (this.hasPoints && this.timeFrom != null && this.timeTo != null) {
+      label += `, ${day(this.timeFrom)} to ${day(this.timeTo)}`;
+    }
+    label += '. Arrow keys pan, plus and minus zoom, 0 resets.';
+    if (label === this.ariaLabel) return;
+    this.ariaLabel = label;
+    this.overlayCanvas.setAttribute('aria-label', label);
+  }
+
   private onDoubleClick = (e: MouseEvent): void => {
     if (!this.options.interaction.doubleClickReset) return;
     e.preventDefault();
@@ -1352,8 +1534,10 @@ export class Chart {
     if (this.frameHandle) cancelAnimationFrame(this.frameHandle);
     clearTimeout(this.wheelHintTimer);
     this.resizeObserver?.disconnect();
+    this.legendObserver?.disconnect();
     this.dprQuery?.removeEventListener('change', this.onDevicePixelRatioChange);
     const el = this.overlayCanvas;
+    el.removeEventListener('keydown', this.onKeyDown);
     el.removeEventListener('pointerdown', this.onPointerDown);
     el.removeEventListener('pointermove', this.onPointerMove);
     el.removeEventListener('pointerup', this.onPointerUp);

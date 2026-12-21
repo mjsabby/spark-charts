@@ -74,6 +74,66 @@ export function withAlpha(color: string, a: number): string {
   return `rgba(${r | 0}, ${g | 0}, ${b | 0}, ${a})`;
 }
 
+/** Blend two colours (`t` = 0 → `a`, 1 → `b`) into an opaque `rgb()`. */
+export function mixColors(a: string, b: string, t: number): string {
+  const p = parseColor(a);
+  const q = parseColor(b);
+  const m = (x: number, y: number): number => Math.round(x + (y - x) * t);
+  return `rgb(${m(p.r, q.r)}, ${m(p.g, q.g)}, ${m(p.b, q.b)})`;
+}
+
+/**
+ * 1-D label placement. Given desired centres (any order) for labels of height
+ * `h`, returns centres (same order) that are at least `gap` px apart, stay
+ * within [minY, maxY], and move each label as little as possible: colliding
+ * neighbours are packed into a block centred on their mean desired position
+ * (least squares). Labels that can't all fit are spread evenly (overlapping).
+ */
+export function spreadLabels(
+  want: readonly number[],
+  h: number,
+  minY: number,
+  maxY: number,
+  gap = 1,
+): number[] {
+  const n = want.length;
+  const out = new Array<number>(n);
+  if (n === 0) return out;
+  const order = want.map((_, i) => i).sort((i, j) => want[i] - want[j]);
+  const pitch = h + gap;
+  const avail = maxY - minY;
+  if (n * pitch - gap > avail) {
+    const step = n > 1 ? Math.max(0, avail - h) / (n - 1) : 0;
+    order.forEach((idx, k) => { out[idx] = minY + h / 2 + k * step; });
+    return out;
+  }
+  // `sum` = Σ (want_j − j·pitch) over a block's members (j relative to the
+  // block), so the best top for the block is sum / count − h / 2.
+  interface Block { first: number; count: number; sum: number; top: number }
+  const blocks: Block[] = [];
+  const place = (b: Block): void => {
+    b.top = clamp(b.sum / b.count - h / 2, minY, maxY - (b.count * pitch - gap));
+  };
+  for (let k = 0; k < n; k++) {
+    const b: Block = { first: k, count: 1, sum: want[order[k]], top: 0 };
+    place(b);
+    blocks.push(b);
+    while (blocks.length > 1) {
+      const cur = blocks[blocks.length - 1];
+      const prev = blocks[blocks.length - 2];
+      if (prev.top + prev.count * pitch <= cur.top) break;
+      prev.sum += cur.sum - cur.count * prev.count * pitch;
+      prev.count += cur.count;
+      place(prev);
+      blocks.pop();
+    }
+  }
+  for (const b of blocks) {
+    for (let j = 0; j < b.count; j++) out[order[b.first + j]] = b.top + h / 2 + j * pitch;
+  }
+  return out;
+}
+
 /** Pick black or white text for legibility on top of `bg`. */
 export function contrastText(bg: string): string {
   const { r, g, b } = parseColor(bg);

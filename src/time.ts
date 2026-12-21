@@ -219,12 +219,34 @@ export function generateTimeTicks(
   }
 
   const out: TimeTick[] = [];
-  let prev: Time | null = null;
+  // Label each tick against the tick *before* it in the infinite sequence —
+  // including the first visible one — so a tick's label depends only on the
+  // calendar, never on where the window starts (no flipping while panning).
+  let prev: Time | null = times.length ? stepBack(times[0], step, tz) : null;
   for (const t of times) {
     out.push({ time: t, unit: u, label: labelFor(t, prev, u, tz), major: isMajor(t, u, tz) });
     prev = t;
   }
   return out;
+}
+
+/** The tick one step before an aligned tick `t`. */
+function stepBack(t: Time, step: Step, tz: Timezone): Time {
+  switch (step.unit) {
+    case 'year':
+      return addYears(t, -step.n, tz);
+    case 'month':
+      return addMonths(t, -step.n, tz);
+    case 'week':
+      return addDaysCal(t, -7 * step.n, tz);
+    case 'day':
+      return addDaysCal(t, -step.n, tz);
+    case 'millisecond':
+    case 'second':
+    case 'minute':
+    case 'hour':
+      return t - step.approx;
+  }
 }
 
 /**

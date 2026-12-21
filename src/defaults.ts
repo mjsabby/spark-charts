@@ -40,6 +40,7 @@ export const DEFAULT_OPTIONS: ChartOptions = {
     minValue: null,
     maxValue: null,
     ticks: 8,
+    minTickSpacing: 28,
     format: autoNumberFormat,
   },
   timeAxis: {
@@ -67,6 +68,9 @@ export const DEFAULT_OPTIONS: ChartOptions = {
   legend: {
     visible: false,
     showClearButton: true,
+    reserveSpace: true,
+    chipBackground: null,
+    chipBorder: null,
   },
   interaction: {
     wheel: 'cooperative',
