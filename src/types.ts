@@ -77,8 +77,10 @@ export interface ValueAxisOptions {
   minValue: number | null;
   /** Fixed maximum; `null` = auto. */
   maxValue: number | null;
-  /** Target number of value ticks. */
+  /** Target number of value ticks (an upper bound on short charts). */
   ticks: number;
+  /** Minimum vertical spacing between value ticks, in CSS px. */
+  minTickSpacing: number;
   /**
    * Formats a value for the axis labels / pills. Axis tick labels also receive
    * the tick `step`, so a formatter can show enough decimals to keep adjacent
@@ -135,6 +137,15 @@ export interface LegendOptions {
   visible: boolean;
   /** Show a "Clear" button that toggles every series off/on. */
   showClearButton: boolean;
+  /**
+   * Push the plot down below the title / legend chips instead of letting them
+   * float over the data (skipped when they'd take over 40% of the height).
+   */
+  reserveSpace: boolean;
+  /** Chip background; `null` derives it from the theme. */
+  chipBackground: string | null;
+  /** Chip border; `null` derives it from the theme. */
+  chipBorder: string | null;
 }
 
 /**

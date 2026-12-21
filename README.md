@@ -22,6 +22,10 @@ decades.
   docked on the value axis), or `'none'` (legend only). Set
   `crosshair.pinLastValue: false` for the older behaviour where the colored pill
   itself follows the crosshair.
+- **Pills never pile up** — value-axis pills (last values, thresholds,
+  crosshair values) and the floating marker pills are laid out together and
+  spread apart when they collide, with a thin leader line back to the exact
+  value; axis tick labels under a pill are hidden instead of half-covered.
 - **Series types** — `LineSeries` (with optional gradient **area** fill),
   `HistogramSeries` (sign-coloured bars / sticks) and `CandlestickSeries`
   (candles or OHLC bars). Dense data is decimated to a min/max envelope per
@@ -45,7 +49,12 @@ decades.
 - **Smart time axis** — picks a nice calendar step (… 1m, 1h, 1d, 1mo, 3mo,
   1y …) for the visible range and labels it hierarchically: months on a
   multi-month view, but the **year** at a year boundary; day numbers on a
-  multi-day view, but the **month** at a month boundary.
+  multi-day view, but the **month** at a month boundary. A tick's label depends
+  only on the calendar, so labels don't change as you pan.
+- **Keyboard & screen readers** — the chart is focusable and described by an
+  `aria-label` (title, series, visible dates); **← / →** pan (Shift: faster),
+  **+ / −** zoom, **0** / **Home** / **Esc** reset. Legend chips are toggle
+  buttons (`aria-pressed`).
 - **HiDPI** aware and **responsive** (redraws on container resize).
 
 No runtime dependencies; ships as ESM with type declarations.
@@ -130,8 +139,10 @@ chart.removeSeries('TLT'); // or chart.removeSeries(s)
 
 Options are deep-merged over `DEFAULT_OPTIONS`; pass only what you want to
 change. Key groups: `layout`, `grid`, `valueAxis` (`side`, `autoScale`,
-`scaleMargins`, `format`, `minValue`/`maxValue`), `timeAxis` (`timezone`,
-`minTickSpacing`, `format`, `crosshairFormat`), `crosshair`, `legend`,
+`scaleMargins`, `format`, `minValue`/`maxValue`, `ticks`/`minTickSpacing`),
+`timeAxis` (`timezone`, `minTickSpacing`, `format`, `crosshairFormat`),
+`crosshair`, `legend` (`visible`, `showClearButton`, `reserveSpace`,
+`chipBackground`/`chipBorder` — `null` derives them from the theme),
 `interaction`, `title`, `zoomSpeed`.
 
 `interaction` controls gestures:

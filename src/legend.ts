@@ -6,6 +6,10 @@
 // when the cursor passes over the title; only the chips capture clicks.
 
 import type { LayoutOptions, LegendOptions } from './types';
+import { mixColors } from './utils';
+
+/** Distance of the title / legend block from the chart's top edge (px). */
+export const LEGEND_INSET_TOP = 8;
 
 interface LegendCallbacks {
   onToggle(id: string): void;
@@ -29,11 +33,18 @@ export class Legend {
   private layout: LayoutOptions;
   private readonly callbacks: LegendCallbacks;
   private clearButton: HTMLButtonElement | null = null;
+  private chipBackground = '';
+  private chipBorder = '';
 
+  /**
+   * `accent` (the crosshair label colour) seeds the chip colours when the
+   * legend options don't set them, so chips follow light / dark themes.
+   */
   constructor(
     layout: LayoutOptions,
     legend: LegendOptions,
     titleText: string,
+    accent: string,
     callbacks: LegendCallbacks,
   ) {
     this.layout = layout;
@@ -41,7 +52,7 @@ export class Legend {
     const el = document.createElement('div');
     Object.assign(el.style, {
       position: 'absolute',
-      top: '8px',
+      top: `${LEGEND_INSET_TOP}px`,
       left: '12px',
       right: '12px',
       pointerEvents: 'none',
@@ -68,12 +79,14 @@ export class Legend {
     this.element = el;
     this.title = title;
     this.chipRow = chipRow;
-    this.applyOptions(layout, legend, titleText);
+    this.applyOptions(layout, legend, titleText, accent);
   }
 
   /** Re-apply layout / legend options at runtime (e.g. a theme flip). */
-  applyOptions(layout: LayoutOptions, legend: LegendOptions, titleText: string): void {
+  applyOptions(layout: LayoutOptions, legend: LegendOptions, titleText: string, accent: string): void {
     this.layout = layout;
+    this.chipBorder = legend.chipBorder ?? accent;
+    this.chipBackground = legend.chipBackground ?? mixColors(layout.background, accent, 0.4);
     this.element.style.fontFamily = layout.fontFamily;
     this.title.style.color = layout.titleColor;
     this.setTitle(titleText);
@@ -111,8 +124,6 @@ export class Legend {
       gap: '6px',
       padding: '3px 9px',
       borderRadius: '6px',
-      border: '1px solid #2a3a55',
-      background: '#16223a',
       fontSize: '12px',
       lineHeight: '1.3',
       transition: 'opacity .12s ease',
@@ -124,6 +135,8 @@ export class Legend {
   private styleButton(b: HTMLButtonElement): void {
     b.style.color = this.layout.titleColor;
     b.style.fontFamily = this.layout.fontFamily;
+    b.style.border = `1px solid ${this.chipBorder}`;
+    b.style.background = this.chipBackground;
   }
 
   setTitle(text: string): void {
@@ -182,6 +195,7 @@ export class Legend {
     const item = this.items.get(id);
     if (!item) return;
     item.chip.style.opacity = visible ? '1' : '0.42';
+    item.chip.setAttribute('aria-pressed', String(visible));
   }
 
   setValue(id: string, text: string): void {
