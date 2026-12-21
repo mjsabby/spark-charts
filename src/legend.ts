@@ -15,7 +15,10 @@ interface LegendCallbacks {
 interface LegendItem {
   chip: HTMLButtonElement;
   dot: HTMLSpanElement;
+  label: HTMLSpanElement;
   valueEl: HTMLSpanElement;
+  /** Last text written to `valueEl` (skips redundant DOM writes per frame). */
+  value: string;
 }
 
 export class Legend {
@@ -23,8 +26,9 @@ export class Legend {
   private readonly title: HTMLDivElement;
   private readonly chipRow: HTMLDivElement;
   private readonly items = new Map<string, LegendItem>();
-  private readonly layout: LayoutOptions;
+  private layout: LayoutOptions;
   private readonly callbacks: LegendCallbacks;
+  private clearButton: HTMLButtonElement | null = null;
 
   constructor(
     layout: LayoutOptions,
@@ -42,45 +46,63 @@ export class Legend {
       right: '12px',
       pointerEvents: 'none',
       zIndex: '3',
-      fontFamily: layout.fontFamily,
       userSelect: 'none',
     } as CSSStyleDeclaration);
 
     const title = document.createElement('div');
-    title.textContent = titleText;
     Object.assign(title.style, {
-      color: layout.titleColor,
       fontSize: '15px',
       fontWeight: '600',
       marginBottom: '6px',
-      display: titleText ? 'block' : 'none',
     } as CSSStyleDeclaration);
 
     const chipRow = document.createElement('div');
     Object.assign(chipRow.style, {
-      display: legend.visible ? 'flex' : 'none',
       flexWrap: 'wrap',
       gap: '6px',
       alignItems: 'center',
     } as CSSStyleDeclaration);
-
-    if (legend.visible && legend.showClearButton) {
-      const clear = this.makeButton();
-      clear.textContent = 'Clear';
-      clear.style.color = layout.textColor;
-      clear.addEventListener('click', () => { this.callbacks.onClear(); });
-      chipRow.appendChild(clear);
-    }
 
     el.appendChild(title);
     el.appendChild(chipRow);
     this.element = el;
     this.title = title;
     this.chipRow = chipRow;
+    this.applyOptions(layout, legend, titleText);
+  }
+
+  /** Re-apply layout / legend options at runtime (e.g. a theme flip). */
+  applyOptions(layout: LayoutOptions, legend: LegendOptions, titleText: string): void {
+    this.layout = layout;
+    this.element.style.fontFamily = layout.fontFamily;
+    this.title.style.color = layout.titleColor;
+    this.setTitle(titleText);
+    this.chipRow.style.display = legend.visible ? 'flex' : 'none';
+
+    const wantClear = legend.visible && legend.showClearButton;
+    if (wantClear && !this.clearButton) {
+      const clear = this.makeButton();
+      clear.textContent = 'Clear';
+      clear.addEventListener('click', () => { this.callbacks.onClear(); });
+      this.chipRow.prepend(clear);
+      this.clearButton = clear;
+    } else if (!wantClear && this.clearButton) {
+      this.clearButton.remove();
+      this.clearButton = null;
+    }
+    if (this.clearButton) {
+      this.styleButton(this.clearButton);
+      this.clearButton.style.color = layout.textColor;
+    }
+    for (const item of this.items.values()) {
+      this.styleButton(item.chip);
+      item.valueEl.style.color = layout.textColor;
+    }
   }
 
   private makeButton(): HTMLButtonElement {
     const b = document.createElement('button');
+    b.type = 'button';
     Object.assign(b.style, {
       pointerEvents: 'auto',
       cursor: 'pointer',
@@ -91,13 +113,17 @@ export class Legend {
       borderRadius: '6px',
       border: '1px solid #2a3a55',
       background: '#16223a',
-      color: this.layout.titleColor,
       fontSize: '12px',
-      fontFamily: this.layout.fontFamily,
       lineHeight: '1.3',
       transition: 'opacity .12s ease',
     } as CSSStyleDeclaration);
+    this.styleButton(b);
     return b;
+  }
+
+  private styleButton(b: HTMLButtonElement): void {
+    b.style.color = this.layout.titleColor;
+    b.style.fontFamily = this.layout.fontFamily;
   }
 
   setTitle(text: string): void {
@@ -131,8 +157,17 @@ export class Legend {
     chip.addEventListener('click', () => { this.callbacks.onToggle(id); });
     this.chipRow.appendChild(chip);
 
-    const item: LegendItem = { chip, dot, valueEl };
+    const item: LegendItem = { chip, dot, label, valueEl, value: '' };
     this.items.set(id, item);
+    this.setActive(id, visible);
+  }
+
+  /** Sync a chip with its series' current title / colour / visibility. */
+  updateSeries(id: string, title: string, color: string, visible: boolean): void {
+    const item = this.items.get(id);
+    if (!item) return;
+    if (item.label.textContent !== title) item.label.textContent = title;
+    item.dot.style.background = color;
     this.setActive(id, visible);
   }
 
@@ -151,7 +186,9 @@ export class Legend {
 
   setValue(id: string, text: string): void {
     const item = this.items.get(id);
-    if (item) item.valueEl.textContent = text;
+    if (!item || item.value === text) return;
+    item.value = text;
+    item.valueEl.textContent = text;
   }
 
   destroy(): void {

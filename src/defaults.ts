@@ -68,6 +68,15 @@ export const DEFAULT_OPTIONS: ChartOptions = {
     visible: false,
     showClearButton: true,
   },
+  interaction: {
+    wheel: 'cooperative',
+    dragPan: true,
+    touchPan: true,
+    panThreshold: 6,
+    doubleClickReset: true,
+    resetButton: true,
+    wheelHint: null,
+  },
   title: '',
   zoomSpeed: 1.1,
 };
@@ -78,20 +87,28 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-/** Deep-merge `override` onto a clone of `base` (functions/arrays replace). */
+/**
+ * Deep-merge `override` onto a deep clone of `base` (functions replace; arrays
+ * replace and are copied). The result never shares mutable objects with either
+ * input, so mutating one chart's options can't leak into `DEFAULT_OPTIONS` or
+ * another chart.
+ */
 export function deepMerge<T>(base: T, override: unknown): T {
-  if (!isPlainObject(base)) {
-    return (override === undefined ? base : (override as T));
+  if (override === undefined) return cloneDeep(base);
+  if (!isPlainObject(override)) return cloneDeep(override as T);
+  const out: Record<string, unknown> = isPlainObject(base) ? cloneDeep(base) : {};
+  for (const key of Object.keys(override)) {
+    const ov = override[key];
+    if (ov !== undefined) out[key] = deepMerge(out[key], ov);
   }
-  const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
-  if (isPlainObject(override)) {
-    for (const key of Object.keys(override)) {
-      const ov = override[key];
-      if (ov === undefined) continue;
-      const bv = out[key];
-      out[key] = isPlainObject(bv) && isPlainObject(ov) ? deepMerge(bv, ov) : ov;
-    }
-  }
+  return out as T;
+}
+
+function cloneDeep<T>(v: T): T {
+  if (Array.isArray(v)) return v.slice() as T;
+  if (!isPlainObject(v)) return v;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(v)) out[key] = cloneDeep(v[key]);
   return out as T;
 }
 

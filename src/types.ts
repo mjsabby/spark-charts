@@ -79,8 +79,12 @@ export interface ValueAxisOptions {
   maxValue: number | null;
   /** Target number of value ticks. */
   ticks: number;
-  /** Formats a value for the axis labels / pills. */
-  format: (value: number) => string;
+  /**
+   * Formats a value for the axis labels / pills. Axis tick labels also receive
+   * the tick `step`, so a formatter can show enough decimals to keep adjacent
+   * labels distinct.
+   */
+  format: (value: number, step?: number) => string;
 }
 
 export interface TimeAxisOptions {
@@ -133,6 +137,34 @@ export interface LegendOptions {
   showClearButton: boolean;
 }
 
+/**
+ * How the mouse wheel / trackpad drives the chart:
+ * - `'cooperative'` — a plain scroll scrolls the page (a hint explains how to
+ *   zoom); Ctrl/⌘ + scroll or a trackpad pinch zooms; a sideways swipe pans.
+ * - `'greedy'` — scrolling over the chart always zooms it.
+ * - `'none'` — the chart ignores the wheel.
+ */
+export type WheelMode = 'cooperative' | 'greedy' | 'none';
+
+export interface InteractionOptions {
+  wheel: WheelMode;
+  /** Drag (mouse / pen) to pan. */
+  dragPan: boolean;
+  /**
+   * One-finger horizontal drag pans on touch screens; vertical swipes always
+   * scroll the page.
+   */
+  touchPan: boolean;
+  /** Horizontal distance (CSS px) a press must travel before it becomes a pan. */
+  panThreshold: number;
+  /** Double-click resets the view (same as `fitContent()`). */
+  doubleClickReset: boolean;
+  /** Show a "Reset" button while the view is zoomed / panned. */
+  resetButton: boolean;
+  /** Text of the cooperative-wheel hint; `null` picks Ctrl or ⌘ per platform. */
+  wheelHint: string | null;
+}
+
 export interface ChartOptions {
   layout: LayoutOptions;
   grid: GridOptions;
@@ -140,8 +172,9 @@ export interface ChartOptions {
   timeAxis: TimeAxisOptions;
   crosshair: CrosshairOptions;
   legend: LegendOptions;
+  interaction: InteractionOptions;
   title: string;
-  /** Mouse-wheel zoom sensitivity (1 = off, 1.1 = gentle). */
+  /** Zoom factor per mouse-wheel notch (1 = off, 1.1 = gentle). */
   zoomSpeed: number;
 }
 
@@ -173,9 +206,17 @@ export interface RenderContext {
   pixelsPerPoint: number;
 }
 
+/** Visible time window, in epoch seconds. */
+export interface TimeRange {
+  from: Time;
+  to: Time;
+}
+
 /** Minimal surface a series uses to talk back to its chart. */
 export interface SeriesHost {
   invalidateMain(): void;
   invalidateOverlay(): void;
   onSeriesDataChanged(): void;
+  /** Title / colour / visibility changed (keeps the legend in sync). */
+  onSeriesOptionsChanged(): void;
 }

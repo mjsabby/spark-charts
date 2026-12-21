@@ -22,17 +22,24 @@ decades.
   docked on the value axis), or `'none'` (legend only). Set
   `crosshair.pinLastValue: false` for the older behaviour where the colored pill
   itself follows the crosshair.
-- **Series types** — `LineSeries` (with optional gradient **area** fill) and
-  `HistogramSeries` (sign-coloured bars / sticks). Dense data is decimated to a
-  min/max envelope per pixel column, so a 20-year daily series stays cheap to
-  draw without losing spikes.
+- **Series types** — `LineSeries` (with optional gradient **area** fill),
+  `HistogramSeries` (sign-coloured bars / sticks) and `CandlestickSeries`
+  (candles or OHLC bars). Dense data is decimated to a min/max envelope per
+  pixel column, so a 20-year daily series — or 200k bars — stays cheap to draw
+  without losing spikes.
 - **Threshold lines** — solid/dashed/dotted horizontal lines with coloured
   name + value pills anchored to the axis (e.g. `high p90  0.92%`).
 - **Add / remove series** — programmatically (`addLineSeries`, `removeSeries`)
   or via the built-in interactive legend (click a chip to toggle, `Clear` to
   toggle all).
-- **Pan / zoom** — drag to pan, mouse-wheel to zoom around the cursor,
-  double-click to reset. The value axis auto-scales to what's visible.
+- **Pan / zoom without accidents** — gestures are *cooperative* by default
+  (like Google Maps / Mapbox): a plain mouse wheel keeps scrolling the page and
+  a hint explains how to zoom; **Ctrl/⌘ + scroll** or a trackpad **pinch**
+  zooms around the cursor (in proportion to the gesture); a **sideways swipe**
+  or a **drag** pans. A press must travel a few pixels sideways before it pans,
+  so clicks never nudge the view, and on touch screens vertical swipes scroll
+  the page. While zoomed, a **Reset** button appears where the axes meet;
+  double-click also resets. The value axis auto-scales to what's visible.
 - **Axis on the left or right** (`valueAxis.side`) with a pluggable value
   formatter (percent, fixed decimals, or your own).
 - **Smart time axis** — picks a nice calendar step (… 1m, 1h, 1d, 1mo, 3mo,
@@ -111,17 +118,36 @@ chart.removeSeries('TLT'); // or chart.removeSeries(s)
 | --- | --- |
 | `addLineSeries(opts)` / `addAreaSeries(opts)` | Add a line (optionally area-filled). |
 | `addHistogramSeries(opts)` | Add sign-coloured bars. |
-| `removeSeries(id \| series)` | Remove a series. |
+| `addCandlestickSeries(opts)` | Add candles / OHLC bars (`setBars(bars)`, `update(bar \| tick)`). |
+| `removeSeries(id \| series)` / `getSeries()` | Remove / list series (ids must be unique). |
 | `addThresholdLine(opts) → id` / `removeThresholdLine(id)` | Manage threshold lines. |
-| `setData(points)` / `update(point)` | On a series: replace / append data. |
-| `setVisibleRange(from, to)` / `fitContent()` | Control the time window. |
-| `getVisibleRange()` | `{ from, to }` in epoch seconds, or `null`. |
+| `setData(points)` / `update(point)` | On a series: replace / append (or replace same-time) data. |
+| `setVisibleRange(from, to)` / `fitContent()` | Control the time window (`fitContent` = reset). |
+| `getVisibleRange()` / `isAutoFit()` | `{ from, to }` in epoch seconds (or `null`) / whether the view still auto-fits. |
+| `subscribeVisibleRangeChange(fn)` / `unsubscribeVisibleRangeChange(fn)` | Get notified on every pan / zoom / fit. |
+| `applyOptions(opts)` | Deep-merge new options at runtime (e.g. a theme flip). |
 | `destroy()` | Detach listeners and remove canvases. |
 
 Options are deep-merged over `DEFAULT_OPTIONS`; pass only what you want to
 change. Key groups: `layout`, `grid`, `valueAxis` (`side`, `autoScale`,
 `scaleMargins`, `format`, `minValue`/`maxValue`), `timeAxis` (`timezone`,
-`minTickSpacing`, `format`, `crosshairFormat`), `crosshair`, `legend`, `title`.
+`minTickSpacing`, `format`, `crosshairFormat`), `crosshair`, `legend`,
+`interaction`, `title`, `zoomSpeed`.
+
+`interaction` controls gestures:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `wheel` | `'cooperative'` | `'cooperative'`: Ctrl/⌘ + scroll or pinch zooms, plain scroll scrolls the page (with a hint). `'greedy'`: scroll always zooms. `'none'`: no wheel zoom. Sideways swipes pan unless `'none'`. |
+| `dragPan` | `true` | Drag with the mouse / pen to pan. |
+| `touchPan` | `true` | One-finger horizontal drag pans; vertical swipes always scroll the page. |
+| `panThreshold` | `6` | Sideways px a press must travel before it pans. |
+| `doubleClickReset` | `true` | Double-click resets the view. |
+| `resetButton` | `true` | Show a **Reset** button while zoomed / panned. |
+| `wheelHint` | `null` | Text of the cooperative hint (`null` = "Use Ctrl/⌘ + scroll to zoom"). |
+
+`zoomSpeed` (default `1.1`) is the zoom factor per mouse-wheel notch; `1`
+disables wheel zoom.
 
 Built-in value formatters: `percentFormat(decimals)`, `fixedFormat(decimals)`,
 `autoNumberFormat`.
@@ -134,7 +160,9 @@ Built-in value formatters: `percentFormat(decimals)`, `fixedFormat(decimals)`,
   `timeAxis.timezone: 'local'` if you need local time.
 - **Auto-fit** is active until the user pans/zooms or you call
   `setVisibleRange`; after that the window is preserved (and clamped into the
-  data bounds) across data updates. `fitContent()` resumes auto-fit.
+  data bounds) across data updates. `fitContent()`, the Reset button,
+  double-click, or zooming all the way out resumes auto-fit. A range set
+  before any data exists is kept and applied once data arrives.
 - The library renders into a container you size with CSS.
 
 ## Development
